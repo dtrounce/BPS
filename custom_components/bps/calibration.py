@@ -64,6 +64,13 @@ MAX_CONSECUTIVE_FAILURES = 6
 AUTO_SAMPLE_INTERVAL = 30  # seconds between dumps in continuous mode
 AUTO_SOLVE_INTERVAL = 900  # seconds between re-solves in continuous mode
 AUTO_MIN_WINDOW = 300  # seconds of data before the first auto solve
+# hn patch: solve often while the window is young, then settle. Each solve is a full
+# refit of the raw window (not a step from the last one), so early solves only show
+# progress sooner; later ones rest on more samples and are spaced out.
+AUTO_SOLVE_SCHEDULE = ((1800, 120), (7200, 300))  # (window age < s, solve every s)
+# Shrink each receiver's correction toward 1 by pairs / (pairs + SHRINK_PAIRS): a
+# receiver heard on one pair gets a third of its raw correction, one on ten pairs ~83%.
+SHRINK_PAIRS = 2.0
 APPLY_EPSILON = 0.01  # relative correction change worth persisting
 DUMP_DEVICES_TIMEOUT_S = 10  # cap on a single bermuda.dump_devices call
 SAMPLES_MAXLEN = 720  # rolling window per pair (6 h at the auto interval)
@@ -83,6 +90,12 @@ DIFF_WEIGHT = 2.0  # direction-difference equations are wall-free; trust them
 POS_SCALE = 0.12  # log10 units before wall-side residuals stop growing much
 NEG_SLOPE = 3.0
 NEG_SCALE = 0.4
+# Stacked floors (hn patch): a floor with "elevation" (m, floor surface above the
+# lowest floor's) and "origin" ({x, y}: the canvas pixel where a point shared by
+# every floor's plan sits, e.g. a building corner) joins one 3D calibration with the
+# other stacked floors, so through-ceiling probe pairs count too.
+STACK_DEFAULT_HEIGHT = 1.0   # receiver mount height (m) assumed when none is set
+STACK_GAP_SCAN = (2.4, 4.0, 0.05)   # floor-gap range (m) the gap estimate scans
 
 
 def _normalize(value):
@@ -226,14 +239,17 @@ def get_calibration_state(hass) -> dict:
 
 
 def _build_receiver_map(coords, floor_name=None) -> dict:
-    """Map receiver slug -> position/scale/floor, for one floor or all floors."""
+    """Map receiver slug -> position/scale/floor, for one floor or all floors.
+    A stacked floor brings every other stacked floor with it."""
     receivers = {}
+    wanted = None if floor_name is None else _stacked_floor_names(coords, floor_name)
     for floor in coords.get("floor", []):
-        if floor_name is not None and _normalize(floor.get("name")) != _normalize(floor_name):
+        if wanted is not None and _normalize(floor.get("name")) not in wanted:
             continue
         scale = floor.get("scale")
         if not scale:
             continue
+        stack = _floor_stack(floor)
         for receiver in floor.get("receivers", []):
             cords = receiver.get("cords") or {}
             if receiver.get("entity_id") and cords.get("x") is not None and cords.get("y") is not None:
@@ -254,8 +270,40 @@ def _build_receiver_map(coords, floor_name=None) -> dict:
                     # true_m and error out every solve on the floor.
                     "height": float(height)
                     if isinstance(height, (int, float)) and 0 <= height <= 10 else None,
+                    # (elevation_m, origin_x_px, origin_y_px) for a stacked floor.
+                    "stack": stack,
                 }
     return receivers
+
+
+def _floor_stack(floor):
+    """(elevation m, origin x px, origin y px) when the floor is stacked, else None."""
+    z = floor.get("elevation")
+    o = floor.get("origin") or {}
+    try:
+        z, ox, oy = float(z), float(o.get("x")), float(o.get("y"))
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) for v in (z, ox, oy)) or not -20 <= z <= 50:
+        return None
+    return (z, ox, oy)
+
+
+def _stacked_floor_names(coords, floor_name):
+    """All stacked floors if floor_name is one of them, else just floor_name."""
+    floors = coords.get("floor", []) if isinstance(coords, dict) else []
+    me = next((f for f in floors if _normalize(f.get("name")) == _normalize(floor_name)), None)
+    if me is None or _floor_stack(me) is None:
+        return {_normalize(floor_name)}
+    return {_normalize(f.get("name")) for f in floors if _floor_stack(f) is not None and f.get("scale")}
+
+
+def _group_of(cal, floor_name):
+    """Normalized names of the floors solved together with floor_name."""
+    mine = [r for r in cal["receivers"].values() if _normalize(r["floor"]) == _normalize(floor_name)]
+    if not mine or not mine[0].get("stack"):
+        return {_normalize(floor_name)}
+    return {_normalize(r["floor"]) for r in cal["receivers"].values() if r.get("stack")}
 
 
 def _match_scanners(cal: dict, devices: dict) -> dict:
@@ -414,8 +462,18 @@ def _ingest_dump(cal: dict, devices: dict) -> None:
 def _true_distance_m(cal: dict, slug_a: str, slug_b: str):
     a = cal["receivers"].get(slug_a)
     b = cal["receivers"].get(slug_b)
-    if not a or not b or _normalize(a["floor"]) != _normalize(b["floor"]) or not a["scale"]:
+    if not a or not b or not a["scale"]:
         return None
+    if _normalize(a["floor"]) != _normalize(b["floor"]):
+        # Different floors: only when both are stacked, in one 3D frame.
+        sa, sb = a.get("stack"), b.get("stack")
+        if not sa or not sb or not b["scale"]:
+            return None
+        ax, ay = (a["x"] - sa[1]) / a["scale"], (a["y"] - sa[2]) / a["scale"]
+        bx, by = (b["x"] - sb[1]) / b["scale"], (b["y"] - sb[2]) / b["scale"]
+        az = sa[0] + (a["height"] if a.get("height") is not None else STACK_DEFAULT_HEIGHT)
+        bz = sb[0] + (b["height"] if b.get("height") is not None else STACK_DEFAULT_HEIGHT)
+        return math.sqrt((ax - bx) ** 2 + (ay - by) ** 2 + (az - bz) ** 2)
     horizontal = math.hypot(a["x"] - b["x"], a["y"] - b["y"]) / a["scale"]
     # Known mount heights make the truth 3D: the probes' adverts travel the
     # slant path, so judging them against the flat map distance reads pure
@@ -429,17 +487,72 @@ def _true_distance_m(cal: dict, slug_a: str, slug_b: str):
 
 
 def solve(cal: dict, floor_name: str):
-    """Fit per-receiver corrections for one floor from the collected samples.
+    """Fit per-receiver corrections for one floor (or one stack of floors).
 
     Returns a result dict, or raises ValueError when there is not enough data.
     """
+    result = _solve_core(cal, floor_name)
+    if result.get("cross_floor_pairs"):
+        try:
+            result["floor_gap"] = _scan_floor_gap(cal, floor_name)
+        except Exception as e:  # diagnostic only; never fail the solve
+            _LOGGER.debug("floor gap scan failed: %s", e)
+    return result
+
+
+def _scan_floor_gap(cal, floor_name):
+    """How well each floor-to-floor gap explains the through-ceiling pairs.
+
+    Two stacked floors only: move the upper floor's elevation over STACK_GAP_SCAN
+    and refit. Walls (and the slab) only lengthen paths and are cheap in the loss,
+    while a pair measuring SHORTER than the geometry is expensive, so the cost
+    rises sharply once the assumed gap is too big; the best gap is a ceiling-side
+    estimate - a guide for setting "elevation", never applied by itself."""
+    floors = sorted({(r["stack"][0], _normalize(r["floor"])) for r in cal["receivers"].values()
+                     if r.get("stack") and _normalize(r["floor"]) in _group_of(cal, floor_name)})
+    if len(floors) != 2:
+        return None
+    (z_lo, lo), (z_hi, hi) = floors
+    lo0, hi0, step = STACK_GAP_SCAN
+    curve = []
+    g = lo0
+    while g <= hi0 + 1e-9:
+        recv = {}
+        for slug, r in cal["receivers"].items():
+            if r.get("stack") and _normalize(r["floor"]) == hi:
+                r = dict(r, stack=(z_lo + g, r["stack"][1], r["stack"][2]))
+            recv[slug] = r
+        try:
+            res = _solve_core(dict(cal, receivers=recv), floor_name)
+            curve.append((round(g, 2), res["_cost"]))
+        except ValueError:
+            pass
+        g += step
+    if not curve:
+        return None
+    best = min(curve, key=lambda c: c[1])
+    return {
+        "current_m": round(z_hi - z_lo, 2),
+        "best_m": best[0],
+        # A best fit on the edge of the scanned range means the pairs did not pin the
+        # gap down (too few near-vertical pairs, or noise): ignore it.
+        "at_edge": ("low" if best[0] <= lo0 + 1e-9 else "high" if best[0] >= round(hi0, 2) - 1e-9 else False),
+        "curve": [{"gap_m": c[0], "cost": round(c[1], 5)} for c in curve],
+    }
+
+
+def _solve_core(cal: dict, floor_name: str):
+    group = _group_of(cal, floor_name)
     pairs = []  # (tx_slug, rx_slug, true_m, measured_m, n_samples)
     for key, values in cal["samples"].items():
         if len(values) < MIN_SAMPLES_PER_PAIR:
             continue
         tx_slug, rx_slug = key.split("|", 1)
         tx_info = cal["receivers"].get(tx_slug)
-        if not tx_info or _normalize(tx_info["floor"]) != _normalize(floor_name):
+        if not tx_info or _normalize(tx_info["floor"]) not in group:
+            continue
+        rx_info = cal["receivers"].get(rx_slug)
+        if not rx_info or _normalize(rx_info["floor"]) not in group:
             continue
         true_m = _true_distance_m(cal, tx_slug, rx_slug)
         if true_m is None or true_m < MIN_TRUE_DISTANCE_M:
@@ -467,7 +580,7 @@ def solve(cal: dict, floor_name: str):
     }
     placed_on_floor = sorted(
         s for s, r in cal["receivers"].items()
-        if _normalize(r["floor"]) == _normalize(floor_name)
+        if _normalize(r["floor"]) in group
     )
     missing_unmatched = [s for s in placed_on_floor if s not in participating and s not in matched_fresh]
     missing_no_data = [s for s in placed_on_floor if s not in participating and s in matched_fresh]
@@ -486,6 +599,11 @@ def solve(cal: dict, floor_name: str):
         )
 
     participants = sorted({p[0] for p in pairs} | {p[1] for p in pairs})
+    # hn patch: through-ceiling pairs share one extra loss term, the slab's, so the
+    # floor/ceiling is not mistaken for receiver bias and the floor gap is separable.
+    floor_of = {s: _normalize(r["floor"]) for s, r in cal["receivers"].items()}
+    is_cross = np.array([1.0 if floor_of.get(p[0]) != floor_of.get(p[1]) else 0.0 for p in pairs])
+    has_cross = bool(is_cross.any())
     index = {slug: i for i, slug in enumerate(participants)}
     n = len(participants)
 
@@ -511,13 +629,14 @@ def solve(cal: dict, floor_name: str):
 
     def residuals(x):
         rx = x[:n]
-        tx = x[n:]
+        tx = x[n:2 * n]
+        slab = x[2 * n] if has_cross else 0.0
         # Absolute equations, asymmetric: e > 0 means the pair measures long,
         # which a wall explains — compress it so walls stay cheap. e < 0 is
         # physically impossible (walls cannot shorten a path), so it stays
         # expensive; the node biases end up tracking each node's cleanest
         # (line-of-sight) paths instead of averaging its walls in.
-        e = y - (rx[rx_idx] + tx[tx_idx])
+        e = y - (rx[rx_idx] + tx[tx_idx] + slab * is_cross)
         e_pos = np.clip(e, 0.0, None)
         e_neg = np.clip(-e, 0.0, None)
         res = (
@@ -530,13 +649,23 @@ def solve(cal: dict, floor_name: str):
             res = np.append(res, DIFF_WEIGHT * (pred_diff - meas_diff))
         return np.append(res, GAUGE_WEIGHT * np.mean(tx))
 
-    fit = least_squares(
-        residuals,
-        np.zeros(2 * n),
-        bounds=(-1.0, 1.0),  # each side capped at a 10x factor
-    )
+    k = 2 * n + (1 if has_cross else 0)
+    lower = np.full(k, -1.0)  # each side capped at a 10x factor
+    upper = np.full(k, 1.0)
+    if has_cross:
+        lower[-1], upper[-1] = 0.0, 0.6  # a slab only lengthens paths (up to ~4x)
+    # Start from the fleet's common offset (the beacons' TX power vs. Bermuda's
+    # ref_power shifts EVERY pair alike): from zero, a fleet-wide x2 puts every
+    # residual on the flat wall side of the loss and the fit stalls at once.
+    # The slab starts inside its bounds for the same reason.
+    x0 = np.zeros(k)
+    x0[:n] = np.clip(float(np.median(y[is_cross == 0])) if (is_cross == 0).any() else float(np.median(y)), -0.9, 0.9)
+    if has_cross:
+        x0[-1] = 0.1
+    fit = least_squares(residuals, x0, bounds=(lower, upper), x_scale=0.1)
     rx = fit.x[:n]
-    tx = fit.x[n:]
+    tx = fit.x[n:2 * n]
+    slab = float(fit.x[2 * n]) if has_cross else 0.0
 
     # Corrections must encode RELATIVE receiver differences only. Any bias
     # shared by the whole fleet — typically the beacons' TX power differing
@@ -545,7 +674,16 @@ def solve(cal: dict, floor_name: str):
     # (points drift out of their zones). Normalize to a geometric mean of 1
     # so the absolute scale stays with Bermuda's own calibration.
     # (Cast to plain floats: numpy scalars are not JSON serializable.)
-    raw_factors = {slug: float(10 ** (-rx[i])) for slug, i in index.items()}
+    pair_count = {}
+    for p in pairs:
+        pair_count[p[0]] = pair_count.get(p[0], 0) + 1
+        pair_count[p[1]] = pair_count.get(p[1], 0) + 1
+    # The fleet offset is not a receiver property: take it out before shrinking.
+    common = float(np.median(rx))
+    raw_factors = {
+        slug: float(10 ** (-(rx[i] - common) * pair_count.get(slug, 0) / (pair_count.get(slug, 0) + SHRINK_PAIRS)))
+        for slug, i in index.items()
+    }
     log_mean = float(np.mean([math.log10(f) for f in raw_factors.values()]))
     corrections = {
         slug: round(min(CORRECTION_MAX, max(CORRECTION_MIN, f / (10 ** log_mean))), 4)
@@ -556,10 +694,6 @@ def solve(cal: dict, floor_name: str):
     # bias, and that is locally invisible — the residuals look clean. The
     # honest observable warning sign is an aggressive correction (genuine
     # hardware gain differences are small) or hardly any pairs to fit from.
-    pair_count = {}
-    for p in pairs:
-        pair_count[p[0]] = pair_count.get(p[0], 0) + 1
-        pair_count[p[1]] = pair_count.get(p[1], 0) + 1
     low_confidence = sorted(
         slug
         for slug in corrections
@@ -573,7 +707,7 @@ def solve(cal: dict, floor_name: str):
         return float(np.median(np.abs(values))) if len(values) else 0.0
 
     before = typical(y)
-    after = typical(y - (rx[rx_idx] + tx[tx_idx]))
+    after = typical(y - (rx[rx_idx] + tx[tx_idx] + slab * is_cross))
 
     matrix = [
         {
@@ -588,8 +722,14 @@ def solve(cal: dict, floor_name: str):
         for p in pairs
     ]
 
+    cross = int(is_cross.sum())
     return {
         "floor": floor_name,
+        # hn patch: the stack this result covers, and how many pairs crossed floors.
+        "floors": sorted({r["floor"] for r in cal["receivers"].values() if _normalize(r["floor"]) in group}),
+        "cross_floor_pairs": cross,
+        "slab_factor": round(10 ** slab, 3),  # through-ceiling path lengthening
+        "_cost": float(fit.cost),
         "solved_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "pairs_used": len(pairs),
         "bidirectional_pairs": len(diff_rows),
@@ -691,7 +831,8 @@ async def _auto_loop(hass, cal: dict) -> None:
                 cal["error"] = f"bermuda.dump_devices failing: {e}"
 
             now = time.time()
-            if now - started >= AUTO_MIN_WINDOW and now - last_solve >= AUTO_SOLVE_INTERVAL:
+            every = next((iv for age, iv in AUTO_SOLVE_SCHEDULE if now - started < age), AUTO_SOLVE_INTERVAL)
+            if now - started >= AUTO_MIN_WINDOW and now - last_solve >= every:
                 last_solve = now
                 try:
                     await _auto_solve_and_apply(hass, cal)
@@ -737,13 +878,17 @@ async def _auto_solve_and_apply_locked(hass, cal: dict) -> None:
     cal["all_placed_slugs"] = _all_placed_slugs(coords)
 
     changed = False
+    solved = {}  # frozenset(group) -> result, so a stack is solved once per cycle
     for floor in coords.get("floor", []):
         floor_name = floor.get("name")
-        on_floor = [s for s, r in cal["receivers"].items() if _normalize(r["floor"]) == _normalize(floor_name)]
+        group = frozenset(_group_of(cal, floor_name))
+        on_floor = [s for s, r in cal["receivers"].items() if _normalize(r["floor"]) in group]
         if len(on_floor) < 3:
             continue
         try:
-            result = solve(cal, floor_name)
+            if group not in solved:
+                solved[group] = solve(cal, floor_name)
+            result = dict(solved[group], floor=floor_name)
         except ValueError:
             continue  # not enough pairs on this floor yet
         cal["results"][floor_name] = result
@@ -940,24 +1085,28 @@ async def _apply_result_locked(hass, cal: dict, result: dict) -> int:
     coords = await _read_coords(hass)
     if not coords:
         raise ValueError("No BPS data saved.")
-    floor = _find_floor(coords, result["floor"])
-    if floor is None:
+    if _find_floor(coords, result["floor"]) is None:
         raise ValueError(f'Floor "{result["floor"]}" no longer exists.')
 
     updated = 0
-    for receiver in floor.get("receivers", []):
-        correction = result["receivers"].get(str(receiver.get("entity_id")))
-        if correction is not None:
-            receiver["correction"] = correction
-            updated += 1
-    floor["calibration"] = {
-        "applied_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "auto": False,
-        "pairs_used": result["pairs_used"],
-        "error_factor_before": result["error_factor_before"],
-        "error_factor_after": result["error_factor_after"],
-    }
-    cal["applied"][floor.get("name")] = dict(result["receivers"])
+    # A stacked (joint) result carries every floor of the stack: write them all.
+    for name in result.get("floors") or [result["floor"]]:
+        floor = _find_floor(coords, name)
+        if floor is None:
+            continue
+        for receiver in floor.get("receivers", []):
+            correction = result["receivers"].get(str(receiver.get("entity_id")))
+            if correction is not None:
+                receiver["correction"] = correction
+                updated += 1
+        floor["calibration"] = {
+            "applied_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "auto": False,
+            "pairs_used": result["pairs_used"],
+            "error_factor_before": result["error_factor_before"],
+            "error_factor_after": result["error_factor_after"],
+        }
+        cal["applied"][floor.get("name")] = dict(result["receivers"])
 
     await save_bps_data(hass, coords)
     return updated
