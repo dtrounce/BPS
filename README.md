@@ -684,6 +684,16 @@ Then:
   at least a floor's height. Cross-floor readings shorter than the vertical leg are
   left out of a floor's fit instead of being clamped to "right underneath".
 
+- **Stairs**: mark the zones a person changes floor through with
+  `"connects_floors": true` (the stairs zone on each floor). A tracker that has not
+  been at one in the last 45 s changes floor only when the other floor leads by a
+  clear margin for a full minute; at the stairs the normal short dwell applies. A
+  phone left on a counter is no longer moved into the room above by a burst of
+  through-ceiling readings, and a missed walk up the stairs still corrects itself.
+- **Heights from the lowest floor**: with top-level `"height_reference":
+  "lowest_floor"`, mount heights are read as measured from the lowest stacked floor
+  and each floor's elevation is taken off (default: above the receiver's own floor).
+
 ## Receiver mount heights
 
 BLE distances are **slant ranges** — the straight line through the air — but

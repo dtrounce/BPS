@@ -56,6 +56,7 @@ from .storage import (
     get_settings_raw, load_settings, save_settings,
 )
 from .zone_adjust import adjust_zones, adjust_subzones
+from . import calibration
 from . import floor_rename
 from .zone_links import build_zone_links, collect_candidates
 from .placement import analyze as analyze_placement
@@ -219,6 +220,21 @@ NO_GO_SNAP_MARGIN_PX = 3.0
 _floor_probability = {}
 _floor_challenge = {}
 _floor_dark_cycles = {}
+
+# --- Floor transitions through stairs -----------------------------------------
+# A zone with "connects_floors": true (the stairs, on each floor it reaches) is the
+# only way a person changes floor. A tracker last placed in or near one may change
+# floor on the normal margin and dwell; one that has not been near any for
+# PORTAL_WINDOW_S needs the challenger to lead by FLOOR_NO_PORTAL_MARGIN for
+# FLOOR_NO_PORTAL_S - so a phone on the kitchen counter is not moved into the closet
+# above it by a few loud through-ceiling readings, yet a missed walk up the stairs
+# still corrects itself within a minute. Floors with no connecting zone keep the old
+# behaviour.
+PORTAL_WINDOW_S = 45.0
+PORTAL_NEAR_M = 1.5           # "near" the stairs: within this of the zone's outline
+FLOOR_NO_PORTAL_MARGIN = 0.25
+FLOOR_NO_PORTAL_S = 60.0
+_floor_portal_seen = {}       # entity -> time the tracker was last at a connecting zone
 
 # Per-tracker Kalman state: entity -> {"x": np.array(4), "P": np.array(4,4),
 # "ts": float, "floor": str}. Reset on floor change, long gap, or prune.
@@ -877,9 +893,9 @@ async def update_receiver_radii(hass, eids):
                     # fails both comparisons), which would otherwise poison
                     # every solve on the floor.
                     horizontal = distance
-                    height = receiver.get("height")
-                    if isinstance(height, (int, float)) and 0 <= height <= 10:
-                        dz = float(height) - tracker_h
+                    height = calibration.mount_height(eids["data"], floor, receiver)
+                    if height is not None:
+                        dz = height - tracker_h
                         horizontal = math.sqrt(max(distance * distance - dz * dz, 0.0))
                     receiver["cords"]["r"] = floor["scale"] * horizontal
                     # Raw SLANT distance for the floor election: radii are in
@@ -1074,8 +1090,20 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
     probs = _update_floor_probabilities(
         entity, {f: s["conf"] for f, s in solved.items()}, valid_floors
     )
+    # Stairs: was the tracker at a connecting zone lately (on its current floor), or
+    # is the challenger's fix at the stairs on its floor (just arrived)?
+    portal_ok = None
+    if incumbent is not None and incumbent in solved:
+        near_inc = _near_portal(new_global_data, entity, incumbent, solved[incumbent]["fix"], solved[incumbent]["scale"])
+        if near_inc is not None:
+            if near_inc:
+                _floor_portal_seen[entity] = time.time()
+            recent = time.time() - _floor_portal_seen.get(entity, 0) <= PORTAL_WINDOW_S
+            arriving = any(_near_portal(new_global_data, entity, f, sv["fix"], sv["scale"])
+                           for f, sv in solved.items() if f != incumbent)
+            portal_ok = bool(recent or arriving)
     lowest_floor_name, challenge = _elect_floor(
-        probs, incumbent, solved, _floor_challenge.get(entity)
+        probs, incumbent, solved, _floor_challenge.get(entity), portal_ok
     )
     if challenge is None:
         _floor_challenge.pop(entity, None)
@@ -1220,6 +1248,7 @@ async def prune_stale_positions(hass):
         _floor_probability.pop(ent, None)
         _floor_challenge.pop(ent, None)
         _floor_dark_cycles.pop(ent, None)
+        _floor_portal_seen.pop(ent, None)
         getattr(update_trilateration_and_zone, "last_floor", {}).pop(ent, None)
         getattr(update_trilateration_and_zone, "last_r_values", {}).pop(ent, None)
         _LOGGER.info("Tracker %s not seen for %ss; clearing its position", ent, timeout)
@@ -1324,8 +1353,8 @@ def _cross_floor_cords(data, floor, tracker_h):
             c = receiver.get("cords") or {}
             if d is None or c.get("x") is None or d > STACK_CROSS_MAX_SLANT_M:
                 continue
-            h = receiver.get("height")
-            h = float(h) if isinstance(h, (int, float)) and 0 <= h <= 10 else tracker_h
+            h = calibration.mount_height(data, g, receiver)
+            h = tracker_h if h is None else h
             dz = (gst[0] + h) - (me[0] + tracker_h)
             d_eff = d / slab
             # A reading shorter than the vertical leg cannot come from a tracker on
@@ -1374,8 +1403,8 @@ def _stack_3d_score(data, floor, fix, tracker_h):
             c = receiver.get("cords") or {}
             if d is None or c.get("x") is None or c.get("y") is None or d > STACK_CROSS_MAX_SLANT_M:
                 continue
-            h = receiver.get("height")
-            h = float(h) if isinstance(h, (int, float)) and 0 <= h <= 10 else tracker_h
+            h = calibration.mount_height(data, g, receiver)
+            h = tracker_h if h is None else h
             rx, ry = (c["x"] - gst[1]) / gst[3], (c["y"] - gst[2]) / gst[3]
             pred = math.sqrt((rx - fx) ** 2 + (ry - fy) ** 2 + (gst[0] + h - fz) ** 2)
             res = d / slab - pred
@@ -1491,7 +1520,36 @@ def _update_floor_probabilities(entity, scores, valid_floors=None):
     return dict(probs)
 
 
-def _elect_floor(probs, incumbent, solved, challenge):
+def _floor_portals(data, entity, floor_name):
+    """Polygons of the zones on floor_name that connect floors (stairs)."""
+    for entity_data in data:
+        if entity_data["entity"] != entity:
+            continue
+        for floor in entity_data["data"]["floor"]:
+            if floor["name"] != floor_name:
+                continue
+            for zone in floor.get("zones") or []:
+                if zone.get("connects_floors"):
+                    coords = zone.get("cords") or []
+                    if len(coords) >= 3:
+                        try:
+                            yield Polygon([(c["x"], c["y"]) for c in coords])
+                        except Exception:  # a malformed zone must not break tracking
+                            continue
+
+
+def _near_portal(data, entity, floor_name, point, scale):
+    """True when point (this floor's pixels) is in or within PORTAL_NEAR_M of a stairs zone;
+    None when the floor has no connecting zone at all."""
+    polys = list(_floor_portals(data, entity, floor_name))
+    if not polys:
+        return None
+    tol = PORTAL_NEAR_M * scale if scale else 0.0
+    pt = Point(float(point[0]), float(point[1]))
+    return any(poly.distance(pt) <= tol for poly in polys)
+
+
+def _elect_floor(probs, incumbent, solved, challenge, portal_ok=None, now=None):
     """Pick the floor to publish. Returns (floor, challenge_state).
 
     The caller guarantees the incumbent is either solved this cycle or None
@@ -1515,10 +1573,19 @@ def _elect_floor(probs, incumbent, solved, challenge):
         return best, None  # no standing incumbent: adopt the best immediately
     if best == incumbent or contenders[best] - contenders[incumbent] < FLOOR_SWITCH_MARGIN:
         return incumbent, None
-    count = challenge["count"] + 1 if challenge and challenge.get("floor") == best else 1
+    same = challenge and challenge.get("floor") == best
+    count = challenge["count"] + 1 if same else 1
+    if portal_ok is False:
+        # Not at the stairs: a floor change needs a clear, sustained lead.
+        now = time.time() if now is None else now
+        since = challenge.get("since", now) if same else now
+        if contenders[best] - contenders[incumbent] >= FLOOR_NO_PORTAL_MARGIN and now - since >= FLOOR_NO_PORTAL_S:
+            return best, None
+        lead_ok = contenders[best] - contenders[incumbent] >= FLOOR_NO_PORTAL_MARGIN
+        return incumbent, {"floor": best, "count": count, "since": since if lead_ok else now}
     if count >= FLOOR_SWITCH_CYCLES:
         return best, None
-    return incumbent, {"floor": best, "count": count}
+    return incumbent, {"floor": best, "count": count, "since": challenge.get("since", time.time()) if same else time.time()}
 
 def _floor_zone_polygons(data, entity, floor_name):
     """Yield (zone entity_id, polygon, buffer_size, no_go) for the floor.

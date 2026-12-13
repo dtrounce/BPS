@@ -254,7 +254,7 @@ def _build_receiver_map(coords, floor_name=None) -> dict:
             cords = receiver.get("cords") or {}
             if receiver.get("entity_id") and cords.get("x") is not None and cords.get("y") is not None:
                 uid = receiver.get("scanner_uid")
-                height = receiver.get("height")
+                height = mount_height(coords, floor, receiver)
                 receivers[str(receiver["entity_id"])] = {
                     "x": float(cords["x"]),
                     "y": float(cords["y"]),
@@ -274,6 +274,24 @@ def _build_receiver_map(coords, floor_name=None) -> dict:
                     "stack": stack,
                 }
     return receivers
+
+
+def mount_height(data, floor, receiver):
+    """A receiver's mount height above ITS floor (m), or None when unset/invalid.
+
+    Heights are entered above the receiver's own floor. A layout whose heights were
+    measured from the lowest floor instead (handy on a stacked house: one tape from
+    the ground) says so with top-level "height_reference": "lowest_floor"; the floor's
+    elevation is then taken off."""
+    h = receiver.get("height")
+    if not isinstance(h, (int, float)) or not math.isfinite(h):
+        return None
+    h = float(h)
+    if isinstance(data, dict) and data.get("height_reference") == "lowest_floor":
+        st = _floor_stack(floor)
+        if st is not None:
+            h -= st[0]
+    return h if 0 <= h <= 10 else None
 
 
 def _floor_stack(floor):

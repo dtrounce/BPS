@@ -183,3 +183,56 @@ def test_3d_score_improves_floor_choice_anywhere_in_the_house(slab):
         ok2 += _candidate_conf(lay, fl, False) > _candidate_conf(lay, other, False)
     assert ok3 / trials >= 0.9
     assert ok3 >= ok2
+
+
+def test_heights_measured_from_the_lowest_floor():
+    lay = _layout()
+    up = lay["floor"][1]
+    r = dict(up["receivers"][0], height=3.8)
+    assert cal_mod.mount_height(lay, up, r) == pytest.approx(3.8)       # default: above its own floor
+    lay["height_reference"] = "lowest_floor"
+    assert cal_mod.mount_height(lay, up, r) == pytest.approx(3.8 - 3.09)
+    down = lay["floor"][0]
+    assert cal_mod.mount_height(lay, down, dict(down["receivers"][0], height=0.6)) == pytest.approx(0.6)
+    # below the floor it belongs to: invalid, not negative
+    assert cal_mod.mount_height(lay, up, dict(r, height=2.0)) is None
+
+
+def _portal_data(stairs=True):
+    sq = lambda x0, y0, x1, y1: [{"x": x0, "y": y0}, {"x": x1, "y": y0}, {"x": x1, "y": y1}, {"x": x0, "y": y1}]
+    floors = [{"name": n, "scale": 10.0, "receivers": [],
+               "zones": [{"entity_id": "stairs", "cords": sq(0, 0, 20, 20), "poly": True, "connects_floors": stairs},
+                         {"entity_id": "room", "cords": sq(100, 100, 200, 200), "poly": True}]}
+              for n in ("Down", "Up")]
+    return [{"entity": "e", "data": {"floor": floors}}]
+
+
+def test_near_portal_reads_the_stairs_zone():
+    data = _portal_data()
+    assert bps._near_portal(data, "e", "Down", (10, 10), 10.0) is True
+    assert bps._near_portal(data, "e", "Down", (30, 10), 10.0) is True      # 1.0 m away, within 1.5 m
+    assert bps._near_portal(data, "e", "Down", (150, 150), 10.0) is False
+    assert bps._near_portal(_portal_data(False), "e", "Down", (10, 10), 10.0) is None
+
+
+def test_floor_change_away_from_the_stairs_needs_a_sustained_clear_lead():
+    probs = {"Down": 0.3, "Up": 0.7}
+    solved = {"Down", "Up"}
+    # at the stairs: the normal dwell (FLOOR_SWITCH_CYCLES) is enough
+    ch = None
+    for _ in range(bps.FLOOR_SWITCH_CYCLES):
+        floor, ch = bps._elect_floor(probs, "Down", solved, ch, portal_ok=True)
+    assert floor == "Up"
+    # away from the stairs: many cycles inside FLOOR_NO_PORTAL_S do not move it ...
+    ch, t = None, 1000.0
+    for i in range(20):
+        floor, ch = bps._elect_floor(probs, "Down", solved, ch, portal_ok=False, now=t + i)
+    assert floor == "Down"
+    # ... a lead held for FLOOR_NO_PORTAL_S does
+    floor, ch = bps._elect_floor(probs, "Down", solved, ch, portal_ok=False, now=t + bps.FLOOR_NO_PORTAL_S + 1)
+    assert floor == "Up"
+    # a small lead away from the stairs never switches, however long
+    ch = None
+    for i in range(0, 600, 10):
+        floor, ch = bps._elect_floor({"Down": 0.42, "Up": 0.58}, "Down", solved, ch, portal_ok=False, now=t + i)
+    assert floor == "Down"
