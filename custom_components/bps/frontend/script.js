@@ -5154,13 +5154,25 @@ document.addEventListener('DOMContentLoaded', async () => {
         return { missUnmatched, missNoData, placedSince };
     }
 
+    // Stacked floors: stacked floors - which floors a joint result covers, and the
+    // floor-gap estimate from the through-ceiling pairs.
+    function calibStackText(result) {
+        if (!result || !Array.isArray(result.floors) || result.floors.length < 2) return "";
+        let t = ` Stacked 3D solve: ${result.floors.join(" + ")}, ${result.cross_floor_pairs || 0} through-ceiling pairs.`;
+        const g = result.floor_gap;
+        if (g && g.best_m != null) t += g.at_edge
+            ? ` Floor gap: set ${g.current_m} m; the fit runs to the ${g.at_edge === "low" ? "low" : "high"} end of ${g.curve && g.curve.length ? g.curve[0].gap_m + "–" + g.curve[g.curve.length - 1].gap_m : "the"} m range, so the pairs don't pin it down yet.`
+            : ` Floor gap: set ${g.current_m} m, best fit ${g.best_m} m.`;
+        return t;
+    }
+
     function renderCalibrationResult(result) {
         const miss = calibMissingNow(result);
         const missingCount = miss.missUnmatched.length + miss.missNoData.length;
         calibStatus.textContent =
             `Floor ${result.floor}: ${result.pairs_used} pairs (${result.bidirectional_pairs} bidirectional), ` +
             `typical error ×${result.error_factor_before} → ×${result.error_factor_after} predicted after correction.` +
-            (missingCount ? ` ${missingCount} placed receiver${missingCount > 1 ? "s" : ""} missing — see below.` : "");
+            (missingCount ? ` ${missingCount} placed receiver${missingCount > 1 ? "s" : ""} missing — see below.` : "") + calibStackText(result);
 
         const slugs = Object.keys(result.receivers).sort();
         const cells = {};
@@ -5252,7 +5264,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             else line += " " + bpsTr("· first solve after a few minutes of data");
             if (result) {
                 line += " " + bpsTr("· floor {}: {} pairs used,", result.floor, result.pairs_used) + " "
-                    + bpsTr("typical error ×{} → ×{}", result.error_factor_before, result.error_factor_after);
+                    + bpsTr("typical error ×{} → ×{}", result.error_factor_before, result.error_factor_after) + calibStackText(result);
                 // Keep the missing-receiver pointer (issue #63) — this line
                 // replaces the one renderCalibrationResult just wrote. Same
                 // reconciled lists so a replaced receiver isn't counted.

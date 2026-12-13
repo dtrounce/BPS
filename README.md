@@ -649,6 +649,33 @@ links) stands out of the mesh.
 - Unlike the two toggles above it needs **no active tracking session**; it is
   off by default and remembers its state.
 
+## Stacked floors (3D calibration and tracking)
+
+Floors that lie directly above one another can share one 3D frame. Give each such
+floor two fields in the saved data:
+
+- `elevation`: metres of its floor surface above the lowest stacked floor's.
+- `origin`: `{"x": .., "y": ..}`, the canvas pixel on that floor's plan of a point
+  every floor's plan shares (a building corner).
+
+Then:
+
+- **Calibration** solves all stacked floors as one group: probe pairs through a
+  floor/ceiling count at their true 3D distance (mount heights used; 1.0 m when
+  unset), with one shared "slab" loss term so the floor is not mistaken for
+  receiver bias. Before fitting, the fleet-wide offset (beacon TX power vs. the
+  distance model's reference) is taken out; receivers heard on few pairs are shrunk
+  toward 1. The panel reports the through-floor pair count and a best-fit floor gap
+  (a guide: the gap and the slab loss trade off when most pairs are diagonal).
+- **Auto calibration** solves every 2 min while the window is young (30 min), then
+  every 5 min to 2 h, then every 15 min.
+- **Tracking**, with top-level `"stack_tracking": true`, also uses the other stacked
+  floors' receivers on each candidate floor: slant divided by the calibrated slab
+  loss per floor crossed, vertical leg removed, position mapped through the shared
+  origin. It waits for an applied stacked calibration (which records the slab loss).
+  Simulated on a two-floor house with 10 receivers: single-cycle floor choice 67%
+  to 82% correct, median position error 2.2 to 1.9 m.
+
 ## Receiver mount heights
 
 BLE distances are **slant ranges** — the straight line through the air — but
