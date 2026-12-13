@@ -1132,6 +1132,38 @@ async def _apply_result_locked(hass, cal: dict, result: dict) -> int:
     return updated
 
 
+async def apply_truth_corrections(hass, cal: dict) -> dict:
+    """Fit corrections (and the slab loss) from the truth marks and write them to
+    every floor. Turns auto calibration off: its receiver-pair solve would
+    overwrite corrections learned from the tracker itself."""
+    from . import truth
+    marks = [m for m in hass.data.get(DOMAIN, {}).get("truth_marks") or [] if time.time() > m.get("until", 0)]
+    async with BPS_FILE_LOCK:
+        coords = await _read_coords(hass)
+        if not coords:
+            raise ValueError("No BPS data saved.")
+        th = coords.get("tracker_height") if isinstance(coords.get("tracker_height"), (int, float)) else 1.0
+        fit = truth.fit_corrections(marks, coords, mount_height, lambda f: _floor_stack(f), float(th))
+        now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        updated = 0
+        for floor in coords.get("floor", []):
+            for receiver in floor.get("receivers", []):
+                c = fit["receivers"].get(str(receiver.get("entity_id")))
+                if c is not None:
+                    receiver["correction"] = c
+                    updated += 1
+            floor["calibration"] = {"applied_at": now, "auto": False, "source": "truth_marks",
+                                    "marks": fit["marks"], "error_factor_before": fit["error_factor_before"],
+                                    "error_factor_after": fit["error_factor_after"],
+                                    "slab_factor": fit["slab_factor"]}
+            cal["applied"][floor.get("name")] = {k: v for k, v in fit["receivers"].items()}
+        await save_bps_data(hass, coords)
+    if cal.get("mode") == "auto":
+        await set_auto_calibration(hass, False)
+    fit["updated"] = updated
+    return fit
+
+
 async def reset_corrections(hass, cal: dict, floor_name: str) -> int:
     async with BPS_FILE_LOCK:
         coords = await _read_coords(hass)
@@ -1219,6 +1251,10 @@ class BPSCalibrationAPI(HomeAssistantView):
                 updated = await apply_corrections(hass, cal, data.get("floor") or cal.get("floor"))
                 await save_calibration_state(hass)
                 return web.json_response({"applied": updated, **_status_payload(cal)})
+            elif action == "truth":
+                fit = await apply_truth_corrections(hass, cal)
+                await save_calibration_state(hass)
+                return web.json_response({"truth": fit, **_status_payload(cal)})
             elif action == "reset":
                 removed = await reset_corrections(hass, cal, data.get("floor") or cal.get("floor"))
                 await save_calibration_state(hass)

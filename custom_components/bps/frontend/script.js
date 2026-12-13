@@ -5382,6 +5382,24 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
     });
 
+    const calibTruth = document.getElementById('calibTruth');
+    if (calibTruth) calibTruth.addEventListener('click', async () => {
+        if (savebuttondiv.contains(saveButton)) {
+            bpsToast("Save Floor Plan first — this reloads the floor data and would discard your unsaved edits.");
+            return;
+        }
+        if (!(await bpsConfirm("Replace every receiver's correction with one fitted from your truth marks? Auto calibration is turned off.", { confirmText: "Calibrate" }))) return;
+        try {
+            const data = await calibRequest({ action: 'truth' });
+            const t = data.truth || {};
+            bpsToast(`From ${t.marks} marks: ${t.updated} receivers, typical error ×${t.error_factor_before} → ×${t.error_factor_after}`
+                + (t.slab_factor ? `, floor loss ×${t.slab_factor}` : '') + '.');
+            await fetchBPSData();
+        } catch (e) {
+            bpsToast(e.message);
+        }
+    });
+
     calibReset.addEventListener('click', async () => {
         if (!mapname.value) {
             bpsToast('Select a floor first.');

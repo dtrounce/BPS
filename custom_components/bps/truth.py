@@ -58,10 +58,13 @@ def collecting(marks, entity, now=None) -> dict | None:
     return None
 
 
-def add_cycle(mark, floor, tri, fp, trust, vector, gain):
+def add_cycle(mark, floor, tri, fp, trust, vector, gain, raw=None):
     """One positioning cycle of a collecting mark. ``tri``/``fp`` are (x, y)
-    or None; ``vector`` is the device's fingerprint, ``gain`` its gain then."""
+    or None; ``vector`` is the device's fingerprint, ``gain`` its gain then;
+    ``raw`` the same readings before any receiver correction (for
+    ``fit_corrections``)."""
     mark["cycles"].append({
+        "raw": {k: round(v, 2) for k, v in (raw or {}).items()},
         "floor": floor,
         "tri": [round(float(tri[0]), 1), round(float(tri[1]), 1)] if tri else None,
         "fp": [round(float(fp[0]), 1), round(float(fp[1]), 1)] if fp else None,
@@ -144,3 +147,83 @@ def trim(marks, now=None):
     now = time.time() if now is None else now
     keep = [m for m in marks if now <= m.get("until", 0) or len(m.get("cycles") or []) >= MIN_CYCLES]
     return keep[-MAX_MARKS:]
+
+
+# --- Calibrating the receivers with the tracker itself -------------------------
+# Receiver-to-receiver calibration measures the proxies' own adverts: their
+# antennas, heights and paths, not a phone's. Truth marks are the tracker at a
+# known spot, so the ratio of the true 3D distance to what each receiver read IS
+# the correction that tracker needs. Through-floor readings at a mark give the
+# slab loss directly. Receivers heard at few marks are shrunk toward the fleet.
+FIT_MIN_MARKS = 3
+FIT_PRIOR = 2.0          # pseudo-marks pulling a receiver toward the fleet median
+FIT_MIN_TRUE_M = 0.5
+
+
+def fit_corrections(marks, coords, mount_height, floor_stack, tracker_h):
+    """Per-receiver correction factors and the slab loss from finished marks.
+
+    ``coords``: the BPS layout; ``mount_height(coords, floor, receiver)`` and
+    ``floor_stack(floor)`` -> (elevation, origin_x, origin_y) or None come from
+    calibration.py. Returns a dict, or raises ValueError when the marks can't
+    support a fit."""
+    floors = {f.get("name"): f for f in (coords or {}).get("floor") or [] if f.get("scale")}
+    levels = sorted({st[0] for st in (floor_stack(f) for f in floors.values()) if st})
+
+    def place(fname, x, y, z_above):
+        f = floors[fname]
+        st, sc = floor_stack(f), float(f["scale"])
+        if st:
+            return ("stack", (x - st[1]) / sc, (y - st[2]) / sc, st[0] + z_above)
+        return (fname, x / sc, y / sc, z_above)
+
+    recv = {}
+    for fname, f in floors.items():
+        for r in f.get("receivers") or []:
+            c = r.get("cords") or {}
+            if r.get("entity_id") and _num(c.get("x")) and _num(c.get("y")):
+                h = mount_height(coords, f, r)
+                recv[r["entity_id"]] = (fname, place(fname, c["x"], c["y"], tracker_h if h is None else h))
+
+    same, cross, used = {}, [], 0
+    for m in marks:
+        cycles = [c for c in m.get("cycles") or [] if c.get("raw")]
+        if len(cycles) < MIN_CYCLES or m.get("floor") not in floors:
+            continue
+        used += 1
+        here = place(m["floor"], m["x"], m["y"], tracker_h)
+        per = {}
+        for c in cycles:
+            for slug, d in c["raw"].items():
+                if _num(d) and d > 0:
+                    per.setdefault(slug, []).append(d)
+        for slug, ds in per.items():
+            if slug not in recv or len(ds) < MIN_CYCLES // 2 + 1:
+                continue
+            rfloor, there = recv[slug]
+            if here[0] != there[0]:
+                continue                         # two unstacked floors: no shared frame
+            true = math.dist(here[1:], there[1:])
+            if true < FIT_MIN_TRUE_M:
+                continue
+            raw = _median(ds)
+            if rfloor == m["floor"]:
+                same.setdefault(slug, []).append(math.log(true / raw))
+            elif levels:
+                zs = [floor_stack(floors[rfloor])[0], floor_stack(floors[m["floor"]])[0]]
+                crossings = abs(levels.index(zs[0]) - levels.index(zs[1]))
+                cross.append((slug, raw, true, max(crossings, 1)))
+    if used < FIT_MIN_MARKS or not same:
+        raise ValueError(f"Need {FIT_MIN_MARKS}+ finished truth marks with readings; have {used}.")
+    fleet = _median([v for vs in same.values() for v in vs])
+    corr = {slug: round(math.exp((sum(vs) + FIT_PRIOR * fleet) / (len(vs) + FIT_PRIOR)), 4) for slug, vs in same.items()}
+    for slug in recv:
+        corr.setdefault(slug, round(math.exp(fleet), 4))     # never heard on its own floor at a mark
+    slab = None
+    if cross:
+        per_cross = [math.log(raw * corr[slug] / true) / k for slug, raw, true, k in cross]
+        slab = round(max(1.0, math.exp(_median(per_cross))), 3)
+    err = lambda c: math.exp(_median([abs(v - math.log(c(slug))) for slug, vs in same.items() for v in vs]))
+    return {"receivers": corr, "slab_factor": slab, "marks": used,
+            "pairs": {slug: len(vs) for slug, vs in same.items()}, "cross_readings": len(cross),
+            "error_factor_before": round(err(lambda s: 1.0), 3), "error_factor_after": round(err(lambda s: corr[s]), 3)}

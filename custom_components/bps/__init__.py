@@ -3072,8 +3072,14 @@ def _fingerprint_cycle(hass, new_global_data, entity, floor_name, tricords):
         gain.learn(fp["ratio"], fp["conf"], entity)
     mark = truth.collecting(dom.get("truth_marks") or [], entity)
     if mark is not None:
+        raw = {}
+        for fl in (layout or {}).get("floor") or []:
+            for r in fl.get("receivers") or []:
+                d, c = r.get("distance"), r.get("correction")
+                if isinstance(d, (int, float)) and d > 0 and r.get("entity_id"):
+                    raw[r["entity_id"]] = d / c if isinstance(c, (int, float)) and c > 0 else d
         truth.add_cycle(mark, floor_name, tricords, (fp["x"], fp["y"]) if fp else None,
-                        fingerprint.trust(fp.get("ratio")) if fp else None, vector, g)
+                        fingerprint.trust(fp.get("ratio")) if fp else None, vector, g, raw)
         _truth_save_later(hass)
     return fp
 

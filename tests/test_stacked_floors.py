@@ -236,3 +236,35 @@ def test_floor_change_away_from_the_stairs_needs_a_sustained_clear_lead():
     for i in range(0, 600, 10):
         floor, ch = bps._elect_floor({"Down": 0.42, "Up": 0.58}, "Down", solved, ch, portal_ok=False, now=t + i)
     assert floor == "Down"
+
+
+def test_truth_marks_fit_tracker_corrections_and_slab():
+    from bps import truth
+    rng = random.Random(11)
+    lay = _layout()
+    bias = {k: rng.uniform(0.7, 1.4) for d in RECV.values() for k in d}
+    slab = 1.6
+    marks = []
+    spots = [("Down", 10, 12), ("Down", 40, 25), ("Down", 60, 10), ("Up", 15, 20), ("Up", 45, 12), ("Up", 62, 28)]
+    for fl, u, v in spots:
+        z, ox, oy, sc = FLOORS[fl]
+        tx = _world(fl, u, v, lay["tracker_height"])
+        m = truth.new_mark("e", fl, ox + u * FT * sc, oy + v * FT * sc, sc, now=0)
+        for _ in range(8):
+            raw = {}
+            for f in lay["floor"]:
+                for r in f["receivers"]:
+                    uu, vv = RECV[f["name"]][r["entity_id"]]
+                    d = math.dist(tx, _world(f["name"], uu, vv, r["height"]))
+                    d *= (slab if f["name"] != fl else 1.0) / bias[r["entity_id"]] * math.exp(rng.gauss(0, 0.08))
+                    raw[r["entity_id"]] = d
+            truth.add_cycle(m, fl, None, None, None, {}, 1.0, raw)
+        marks.append(m)
+    fit = truth.fit_corrections(marks, lay, cal_mod.mount_height, cal_mod._floor_stack, lay["tracker_height"])
+    assert fit["marks"] == 6
+    for k, b in bias.items():
+        assert fit["receivers"][k] == pytest.approx(b, rel=0.2)
+    assert fit["slab_factor"] == pytest.approx(slab, rel=0.15)
+    assert fit["error_factor_after"] < fit["error_factor_before"]
+    with pytest.raises(ValueError):
+        truth.fit_corrections(marks[:2], lay, cal_mod.mount_height, cal_mod._floor_stack, 1.0)

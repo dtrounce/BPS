@@ -694,6 +694,15 @@ Then:
   "lowest_floor"`, mount heights are read as measured from the lowest stacked floor
   and each floor's elevation is taken off (default: above the receiver's own floor).
 
+- **Calibrate from truth marks**: receiver-pair calibration measures the
+  receivers' own adverts, which a phone's do not resemble (other antenna, height,
+  paths). With a few truth marks of the tracker itself (Accuracy: press 📍, click
+  where it really is, keep it still 45 s), *Calibrate from truth marks* sets each
+  receiver's correction from true 3D distance over what it read there, shrunk
+  toward the fleet for receivers heard at few marks, and the slab loss from the
+  through-floor readings. Six marks spread over both floors are a good start. It
+  turns auto calibration off, which would overwrite it.
+
 ## Receiver mount heights
 
 BLE distances are **slant ranges** — the straight line through the air — but
