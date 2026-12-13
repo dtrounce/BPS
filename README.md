@@ -675,6 +675,14 @@ Then:
   origin. It waits for an applied stacked calibration (which records the slab loss).
   Simulated on a two-floor house with 10 receivers: single-cycle floor choice 67%
   to 82% correct, median position error 2.2 to 1.9 m.
+- **Floor election in 3D**, with `stack_tracking` on: each candidate floor's fix is
+  also judged against every stacked receiver's reading as a 3D slant distance through
+  the floors. A reading longer than predicted (walls, the slab) costs little; one
+  shorter than predicted counts against the floor. So a phone on a kitchen counter is
+  no longer elected into the closet right above it because the closet's receiver on
+  a high shelf reads it closest: from up there, the kitchen's own receivers would read
+  at least a floor's height. Cross-floor readings shorter than the vertical leg are
+  left out of a floor's fit instead of being clamped to "right underneath".
 
 ## Receiver mount heights
 

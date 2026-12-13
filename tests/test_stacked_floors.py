@@ -95,3 +95,91 @@ def test_cross_floor_cords_need_flag_and_calibrated_slab():
     assert r == pytest.approx(sc * math.sqrt((6.0 / 1.4) ** 2 - 3.09 ** 2), rel=1e-6)
     lay["stack_tracking"] = False
     assert bps._cross_floor_cords(lay, up, 1.0) == []
+
+
+def _candidate_conf(lay, name, use_3d=True):
+    """One floor's election confidence, as update_trilateration_and_zone scores it."""
+    floor = next(f for f in lay["floor"] if f["name"] == name)
+    z, ox, oy, sc = FLOORS[name]
+    th = lay["tracker_height"]
+    own = []
+    for r in floor["receivers"]:
+        dz = r["height"] - th
+        hor = math.sqrt(max(r["distance"] ** 2 - dz * dz, 0.0))
+        own.append((r["cords"]["x"], r["cords"]["y"], hor * sc))
+    cords = own + bps._cross_floor_cords(lay, floor, th)
+    weighted = [(x, y, r, 1.0) for x, y, r in cords]
+    fix = bps.trilaterate(weighted, min_weight_radius=0.5 * sc)
+    conf, _rms, _cov = bps._score_floor_fit(fix, weighted, sc)
+    if use_3d:
+        s3 = bps._stack_3d_score(lay, floor, fix, th)
+        if s3:
+            conf *= s3[0]
+    return conf
+
+
+def _readings(lay, truth_floor, u, v, slab, noise, rng):
+    tx = _world(truth_floor, u, v, lay["tracker_height"])
+    for f in lay["floor"]:
+        crossings = 0 if f["name"] == truth_floor else 1
+        for r in f["receivers"]:
+            k = r["entity_id"]
+            uu, vv = RECV[f["name"]][k]
+            d = math.dist(tx, _world(f["name"], uu, vv, r["height"]))
+            r["distance"] = d * slab ** crossings * math.exp(rng.gauss(0, noise))
+
+
+def test_3d_score_keeps_a_tracker_downstairs_under_a_high_upstairs_receiver():
+    """The kitchen-counter case: a phone downstairs, right under an upstairs receiver
+    on a high shelf. Per floor, the upstairs fit explains its own receivers well
+    (it puts the phone in the closet); only the downstairs receivers, read in 3D,
+    say it cannot be up there."""
+    rng = random.Random(7)
+    lay = _layout(slab=None)                       # before a stacked calibration
+    for r in lay["floor"][1]["receivers"]:
+        if r["entity_id"] == "r6":
+            r["height"] = 2.0                      # high shelf
+    u, v = 9, 28                                    # under r6
+    RECV["Down"]["r9"] = (12, 25)                   # a kitchen receiver near the phone
+    z, ox, oy, sc = FLOORS["Down"]
+    lay["floor"][0]["receivers"].append({"entity_id": "r9", "height": 1.0,
+                                         "cords": {"x": ox + 12 * FT * sc, "y": oy + 25 * FT * sc}})
+    try:
+        wins_3d = wins_2d = 0
+        trials = 200
+        for _ in range(trials):
+            _readings(lay, "Down", u, v, slab=1.5, noise=0.2, rng=rng)
+            wins_3d += _candidate_conf(lay, "Down") > _candidate_conf(lay, "Up")
+            wins_2d += _candidate_conf(lay, "Down", False) > _candidate_conf(lay, "Up", False)
+        assert wins_3d / trials >= 0.97
+        assert wins_3d > wins_2d
+    finally:
+        RECV["Down"].pop("r9", None)
+
+
+def test_3d_score_needs_stack_tracking_and_drops_impossible_cross_readings():
+    lay = _layout(slab=1.5)
+    for f in lay["floor"]:
+        for r in f["receivers"]:
+            r["distance"] = 1.0                    # shorter than any floor-to-floor leg
+    up = lay["floor"][1]
+    assert bps._cross_floor_cords(lay, up, 1.0) == []   # impossible from Up: left out, not clamped to 0
+    assert bps._stack_3d_score(lay, up, (500.0, 500.0), 1.0) is not None
+    lay["stack_tracking"] = False
+    assert bps._stack_3d_score(lay, up, (500.0, 500.0), 1.0) is None
+
+
+@pytest.mark.parametrize("slab", [None, 1.5])
+def test_3d_score_improves_floor_choice_anywhere_in_the_house(slab):
+    rng = random.Random(5)
+    lay = _layout(slab=slab)
+    ok3 = ok2 = 0
+    trials = 300
+    for _ in range(trials):
+        fl = rng.choice(["Down", "Up"])
+        other = "Up" if fl == "Down" else "Down"
+        _readings(lay, fl, rng.uniform(2, 66), rng.uniform(2, 32), slab=1.5, noise=0.35, rng=rng)
+        ok3 += _candidate_conf(lay, fl) > _candidate_conf(lay, other)
+        ok2 += _candidate_conf(lay, fl, False) > _candidate_conf(lay, other, False)
+    assert ok3 / trials >= 0.9
+    assert ok3 >= ok2

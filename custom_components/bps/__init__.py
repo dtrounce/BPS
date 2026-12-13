@@ -1002,6 +1002,16 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
         if fix is None:
             continue  # this floor's readings don't converge; not a contender
         conf, rms_m, coverage = _score_floor_fit(fix, weighted, scale)
+        # Stacked floors: judge the fix against every floor's receivers in 3D,
+        # not only this floor's (a wrong floor fits its own receivers fine).
+        ent_data = next((e["data"] for e in new_global_data if e["entity"] == entity), {})
+        fl = next((f for f in ent_data.get("floor", []) if f.get("name") == floor_name), None)
+        s3 = _stack_3d_score(ent_data, fl, fix, _tracker_height(ent_data)) if fl is not None else None
+        if s3 is not None:
+            # Multiplicative: the floor's own fit still counts, and a fix the other
+            # floors' receivers contradict is marked down. Simulated (two floors,
+            # 9 receivers, 30% log noise): single-cycle floor choice 80-89% -> 93-98%.
+            conf *= s3[0]
         # A fit landing in this floor's no-go zone is physically impossible
         # here (issue #60): down-weight it so the competition prefers the
         # floor where that spot is a real room. Down-weight, not eliminate —
@@ -1248,6 +1258,17 @@ async def process_entities(hass, new_global_data):
     await asyncio.gather(*tasks)  # Run all entities in parallel, but maintain the correct internal order
 
 STACK_CROSS_MAX_SLANT_M = 12.0   # through-floor readings beyond this add noise, not position
+STACK_SHORT_TOL_M = 0.5          # how much shorter than the geometry a reading may be (noise)
+# 3D election score (stack_tracking): every stacked receiver's reading is compared
+# with the slant distance the fix predicts for it, through the floors. Walls and
+# slabs only lengthen a reading, so a reading LONGER than predicted costs little;
+# one SHORTER than predicted is evidence the tracker is not where this floor puts
+# it, and costs a lot. That is what tells the kitchen counter from the closet
+# right above it: from the closet, the kitchen's receivers would read at least a
+# floor's height away; on the counter they read a metre.
+STACK_LONG_DISCOUNT = 0.35       # residual weight when the reading is longer than predicted
+STACK_SHORT_WEIGHT = 1.5         # residual weight when it is shorter
+STACK_NEAR_M = 3.0               # nearer readings are more reliable: weight 1 / (1 + d / this)
 
 
 def _stack_info(floor):
@@ -1307,10 +1328,66 @@ def _cross_floor_cords(data, floor, tracker_h):
             h = float(h) if isinstance(h, (int, float)) and 0 <= h <= 10 else tracker_h
             dz = (gst[0] + h) - (me[0] + tracker_h)
             d_eff = d / slab
+            # A reading shorter than the vertical leg cannot come from a tracker on
+            # this floor. Clamping it to 0 put the tracker straight above / below the
+            # receiver (a phone on the kitchen counter solved into the closet above
+            # it); leave it out of this floor's fit - the 3D election score counts
+            # it against this floor instead.
+            if d_eff < abs(dz) - STACK_SHORT_TOL_M:
+                continue
             horizontal = math.sqrt(max(d_eff * d_eff - dz * dz, 0.0))
             wx, wy = (c["x"] - gst[1]) / gst[3], (c["y"] - gst[2]) / gst[3]
             out.append((wx * me[3] + me[1], wy * me[3] + me[2], horizontal * me[3]))
     return out
+
+
+def _stack_3d_score(data, floor, fix, tracker_h):
+    """How well a fix on `floor` explains EVERY stacked receiver's reading, in 3D.
+
+    Returns (quality 0..1, receivers used, rms metres) or None when the floor is
+    not stacked or stack_tracking is off. Uses the raw (corrected) slant readings
+    of all stacked floors, never the per-floor horizontal radii (those assume the
+    tracker is on the receiver's floor, which is the question being decided)."""
+    me = _stack_info(floor)
+    if me is None or not data.get("stack_tracking"):
+        return None
+    fx, fy = (fix[0] - me[1]) / me[3], (fix[1] - me[2]) / me[3]
+    fz = me[0] + tracker_h
+    floors = [(g, _stack_info(g)) for g in data.get("floor", [])]
+    levels = sorted({st[0] for _g, st in floors if st is not None})
+    num = den = 0.0
+    n = 0
+    for g, gst in floors:
+        if gst is None:
+            continue
+        # The calibrated slab loss, per floor crossed, as the cross-floor fit uses it;
+        # 1 (no allowance) until a stacked calibration has recorded one - the long-
+        # reading discount then absorbs the slab.
+        crossings = abs(levels.index(gst[0]) - levels.index(me[0]))
+        try:
+            slab = max(1.0, float((g.get("calibration") or {}).get("slab_factor")
+                                  or (floor.get("calibration") or {}).get("slab_factor") or 1.0)) ** crossings
+        except (TypeError, ValueError):
+            slab = 1.0
+        for receiver in g.get("receivers", []):
+            d = receiver.get("distance")
+            c = receiver.get("cords") or {}
+            if d is None or c.get("x") is None or c.get("y") is None or d > STACK_CROSS_MAX_SLANT_M:
+                continue
+            h = receiver.get("height")
+            h = float(h) if isinstance(h, (int, float)) and 0 <= h <= 10 else tracker_h
+            rx, ry = (c["x"] - gst[1]) / gst[3], (c["y"] - gst[2]) / gst[3]
+            pred = math.sqrt((rx - fx) ** 2 + (ry - fy) ** 2 + (gst[0] + h - fz) ** 2)
+            res = d / slab - pred
+            res *= STACK_LONG_DISCOUNT if res > 0 else STACK_SHORT_WEIGHT
+            w = 1.0 / (1.0 + d / STACK_NEAR_M)
+            num += w * res * res
+            den += w
+            n += 1
+    if n < 3 or den <= 0:
+        return None
+    rms = math.sqrt(num / den) * math.sqrt(n / max(n - 2.0, 1.0))
+    return 1.0 / (1.0 + (rms / FLOOR_RESIDUAL_SCALE_M) ** 2), n, rms
 
 
 def extract_candidate_floors(new_global_data, tmpentity):
