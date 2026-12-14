@@ -205,6 +205,12 @@ COVERAGE_TARGET_N = 5.0      # heard receivers at which the coverage term satura
 # candidate still wins and its position is snapped out to the nearest allowed
 # zone — so a tracker is never left position-less.
 NO_GO_CONF_PENALTY = 0.15
+# A floor with "confine_to_zones": true has zones that cover every place a tracker can be
+# on it (an upper floor: its rooms and balconies, nothing over the garden). A fit outside
+# them is impossible there, by how far: its election confidence is multiplied by
+# exp(-metres outside / CONFINE_SCALE_M), and the solver is bounded by the zones alone
+# (not by receivers that sit outside them). Down-weight, not eliminate, as for no-go.
+CONFINE_SCALE_M = 1.0
 # When snapping a fix out of dead space, grow the no-go footprint by this many
 # pixels before subtracting it from the allowed region, so the snap target's
 # boundary sits clear of the (boundary-inclusive) no-go edge rather than
@@ -1005,8 +1011,12 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
         # fitted position is the best point WITHIN the map, not a runaway fix
         # that would need clamping afterwards.
         zone_polys = list(_floor_zone_polygons(new_global_data, entity, floor_name))
-        xs = [p[0] for p in weighted]
-        ys = [p[1] for p in weighted]
+        ent_data = next((e["data"] for e in new_global_data if e["entity"] == entity), {})
+        fl = next((f for f in ent_data.get("floor", []) if f.get("name") == floor_name), None)
+        allowed = [poly for _z, poly, _b, no_go in zone_polys if not no_go]
+        confine = bool(fl and fl.get("confine_to_zones") and allowed)
+        xs = [] if confine else [p[0] for p in weighted]
+        ys = [] if confine else [p[1] for p in weighted]
         for _zone_id, polygon, _buffer_size, _no_go in zone_polys:
             minx, miny, maxx, maxy = polygon.bounds
             xs.extend((minx, maxx))
@@ -1020,8 +1030,6 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
         conf, rms_m, coverage = _score_floor_fit(fix, weighted, scale)
         # Stacked floors: judge the fix against every floor's receivers in 3D,
         # not only this floor's (a wrong floor fits its own receivers fine).
-        ent_data = next((e["data"] for e in new_global_data if e["entity"] == entity), {})
-        fl = next((f for f in ent_data.get("floor", []) if f.get("name") == floor_name), None)
         s3 = _stack_3d_score(ent_data, fl, fix, _tracker_height(ent_data)) if fl is not None else None
         if s3 is not None:
             # Multiplicative: the floor's own fit still counts, and a fix the other
@@ -1034,6 +1042,8 @@ async def update_trilateration_and_zone(hass, new_global_data, entity):
         # a sole candidate still wins and is snapped out below.
         if _point_in_no_go(fix, zone_polys):
             conf *= NO_GO_CONF_PENALTY
+        if confine:
+            conf *= _confine_factor(allowed, fix, scale)
         solved[floor_name] = {
             "fix": fix,
             "weighted": weighted,
@@ -1648,6 +1658,12 @@ def _floor_zone_polygons(data, entity, floor_name):
                         height = max(ys) - min(ys)
                         buffer_size = ((width + height) / 2) * buffer_percent
                         yield zone["entity_id"], polygon, buffer_size, bool(zone.get("no_go"))
+
+
+def _confine_factor(allowed, point, scale):
+    """exp(-metres outside the allowed polygons / CONFINE_SCALE_M); 1.0 inside."""
+    out_m = unary_union(allowed).distance(Point(float(point[0]), float(point[1]))) / (scale or 1.0)
+    return math.exp(-out_m / CONFINE_SCALE_M) if out_m > 0 else 1.0
 
 
 def _point_in_no_go(point, zone_polys):

@@ -693,6 +693,11 @@ Then:
 - **Heights from the lowest floor**: with top-level `"height_reference":
   "lowest_floor"`, mount heights are read as measured from the lowest stacked floor
   and each floor's elevation is taken off (default: above the receiver's own floor).
+- **Floors that end at their walls**: a floor with `"confine_to_zones": true` has
+  zones covering every place a tracker can be on it (an upper floor: rooms and
+  balconies, nothing over the garden). The solver is bounded by those zones alone, and
+  a fit outside them loses election confidence by `exp(-metres outside / 1 m)`, so a
+  tracker in the kitchen is not elected upstairs at a spot over the lawn.
 
 - **Calibrate from truth marks**: receiver-pair calibration measures the
   receivers' own adverts, which a phone's do not resemble (other antenna, height,

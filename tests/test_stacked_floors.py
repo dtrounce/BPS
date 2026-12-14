@@ -268,3 +268,15 @@ def test_truth_marks_fit_tracker_corrections_and_slab():
     assert fit["error_factor_after"] < fit["error_factor_before"]
     with pytest.raises(ValueError):
         truth.fit_corrections(marks[:2], lay, cal_mod.mount_height, cal_mod._floor_stack, 1.0)
+
+
+def test_confine_to_zones_marks_down_a_fix_off_the_floor():
+    """An upper floor's zones are all it has: a fix over the garden is marked down by how far."""
+    from shapely.geometry import Polygon
+    from custom_components.bps import _confine_factor, CONFINE_SCALE_M
+    house = [Polygon([(0, 0), (100, 0), (100, 50), (0, 50)])]          # 10 px per metre
+    assert _confine_factor(house, (50, 25), 10) == 1.0
+    assert _confine_factor(house, (100, 25), 10) == 1.0                 # on the wall
+    two_m = _confine_factor(house, (120, 25), 10)
+    assert abs(two_m - math.exp(-2 / CONFINE_SCALE_M)) < 1e-9
+    assert _confine_factor(house, (150, 25), 10) < two_m < _confine_factor(house, (105, 25), 10)
